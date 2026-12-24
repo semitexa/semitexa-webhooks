@@ -149,6 +149,42 @@ SQL);
     }
 
     // ------------------------------------------------------------------
+    //  What an outcome is recorded with
+    // ------------------------------------------------------------------
+
+    /** An answer is kept cut at 64 KiB, not decoded, in the receiver's charset; an error is an exception's message. */
+    #[Test]
+    public function an_outcome_is_recorded_whatever_bytes_it_holds(): void
+    {
+        $texts = [
+            'plain'               => ['{"ok":true}', '{"ok":true}'],
+            'cut inside a letter' => [substr('її', 0, 3), "ї\u{FFFD}"],
+            'windows-1251'        => ["\xcd\xe5\xf2", "\u{FFFD}\u{FFFD}\u{FFFD}"],
+        ];
+        $id = fn (): string => $this->repo->claimAndLease('worker-A', new \DateTimeImmutable('+60 seconds'))?->getId() ?? self::fail('nothing to claim');
+        $expected = [];
+        foreach ($texts as $which => [$text, $kept]) {
+            $this->makeDelivery("delivered, {$which}");
+            $this->repo->markDeliveredIfOwned($id(), 'worker-A', 200, $text, $text);
+            $expected[] = ["delivered, {$which}", 'delivered', $kept, $kept, null];
+
+            $this->makeDelivery("failed, {$which}");
+            $this->repo->markFailedIfOwned($id(), 'worker-A', 400, $text, $text);
+            $expected[] = ["failed, {$which}", 'failed', null, $kept, $kept];
+
+            $this->makeDelivery("retried, {$which}");
+            $this->repo->markRetryScheduledIfOwned($id(), 'worker-A', new \DateTimeImmutable('+1 hour'), $text);
+            $expected[] = ["retried, {$which}", 'retry_scheduled', null, null, $kept];
+        }
+        $rows = $this->orm->getAdapter()->execute('SELECT idempotency_key, status, last_response_headers_json, last_response_body, last_error FROM webhook_outbox')->fetchAll();
+        $recorded = array_map(array_values(...), $rows);
+        sort($expected);
+        sort($recorded);
+
+        self::assertSame($expected, $recorded);
+    }
+
+    // ------------------------------------------------------------------
     //  Claim atomicity
     // ------------------------------------------------------------------
 

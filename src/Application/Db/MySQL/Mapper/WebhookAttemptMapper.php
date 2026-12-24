@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Semitexa\Webhooks\Application\Db\MySQL\Mapper;
 
+use Semitexa\Core\Support\Str;
 use Semitexa\Orm\Attribute\AsMapper;
 use Semitexa\Orm\Domain\Contract\ResourceModelMapperInterface;
 use Semitexa\Webhooks\Application\Db\MySQL\Model\WebhookAttemptResourceModel;
@@ -52,7 +53,9 @@ final class WebhookAttemptMapper implements ResourceModelMapperInterface
             statusAfter: $domainModel->getStatusAfter(),
             workerId: $domainModel->getWorkerId(),
             httpStatus: $domainModel->getHttpStatus(),
-            message: $domainModel->getMessage(),
+            // An exception's message has any length and any bytes. Refused, it stopped the worker, and
+            // turned a request whose processor had failed into a 500, both after the outcome was saved.
+            message: $domainModel->getMessage() === null ? null : Str::clip($domainModel->getMessage(), WebhookAttemptResourceModel::MESSAGE_LENGTH),
             detailsJson: $domainModel->getDetails() !== null ? json_encode($domainModel->getDetails(), JSON_THROW_ON_ERROR) : null,
             createdAt: $domainModel->getCreatedAt(),
         );

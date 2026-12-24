@@ -132,6 +132,25 @@ SQL);
         )->fetchColumn();
     }
 
+    /**
+     * What a processor says is a driver's or a server's message. Refused, the row stayed `processing`:
+     * every retry of the sender was its duplicate, and the event was lost.
+     */
+    #[Test]
+    public function a_failure_whose_reason_is_not_utf8_is_recorded_and_its_retry_runs(): void
+    {
+        $delivery = $this->repo->insertOrMatchDedupe($this->makeDelivery('dedupe-test-reason'));
+        $delivery->markVerified();
+        $delivery->markProcessing();
+        $this->repo->save($delivery);
+        $delivery->markFailed("acc\xe8s refus\xe9");
+        $this->repo->save($delivery);
+
+        $retry = $this->repo->insertOrMatchDedupe($this->makeDelivery('dedupe-test-reason'));
+
+        self::assertSame([InboundStatus::Received, "acc\u{FFFD}s refus\u{FFFD}"], [$retry->getStatus(), $retry->getLastError()]);
+    }
+
     // ------------------------------------------------------------------
     //  Sequential atomic-claim contract
     // ------------------------------------------------------------------

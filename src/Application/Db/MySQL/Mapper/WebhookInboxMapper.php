@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Semitexa\Webhooks\Application\Db\MySQL\Mapper;
 
+use Semitexa\Core\Support\Str;
 use Semitexa\Orm\Attribute\AsMapper;
 use Semitexa\Orm\Domain\Contract\ResourceModelMapperInterface;
 use Semitexa\Webhooks\Application\Db\MySQL\Model\WebhookInboxResourceModel;
@@ -74,7 +75,9 @@ final class WebhookInboxMapper implements ResourceModelMapperInterface
             processedAt: $domainModel->getProcessedAt(),
             failedAt: $domainModel->getFailedAt(),
             duplicateCount: $domainModel->getDuplicateCount(),
-            lastError: $domainModel->getLastError(),
+            // The processor's exception. Refused, the row stayed Processing: every retry of the sender
+            // was a duplicate of it, and the event was lost.
+            lastError: $domainModel->getLastError() === null ? null : Str::utf8($domainModel->getLastError()),
             metadataJson: $domainModel->getMetadata() !== null ? json_encode($domainModel->getMetadata(), JSON_THROW_ON_ERROR) : null,
             createdAt: $domainModel->getCreatedAt(),
             updatedAt: new \DateTimeImmutable(),

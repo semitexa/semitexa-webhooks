@@ -21,6 +21,9 @@ final readonly class WebhookAttemptResourceModel
     use HasColumnReferences;
     use HasRelationReferences;
 
+    /** Characters, as VARCHAR counts them. */
+    public const int MESSAGE_LENGTH = 512;
+
     public function __construct(
         #[PrimaryKey(strategy: 'uuid')]
         #[Column(type: MySqlType::Binary, length: 16)]
@@ -53,7 +56,7 @@ final readonly class WebhookAttemptResourceModel
         #[Column(name: 'http_status', type: MySqlType::Int, nullable: true)]
         public ?int $httpStatus,
 
-        #[Column(type: MySqlType::Varchar, length: 512, nullable: true)]
+        #[Column(type: MySqlType::Varchar, length: self::MESSAGE_LENGTH, nullable: true)]
         public ?string $message,
 
         #[Column(name: 'details_json', type: MySqlType::LongText, nullable: true)]

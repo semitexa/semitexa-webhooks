@@ -9,6 +9,7 @@ use Semitexa\Orm\Exception\DeadlockException;
 use Semitexa\Core\Log\StaticLoggerBridge;
 use Semitexa\Core\Attribute\InjectAsReadonly;
 use Semitexa\Core\Attribute\SatisfiesRepositoryContract;
+use Semitexa\Core\Support\Str;
 use Semitexa\Orm\OrmManager;
 use Semitexa\Orm\Query\Direction;
 use Semitexa\Orm\Query\Operator;
@@ -252,8 +253,8 @@ final class OutboundDeliveryRepository implements OutboundDeliveryRepositoryInte
                 'delivering' => OutboundStatus::Delivering->value,
                 'now' => (new \DateTimeImmutable())->format('Y-m-d H:i:s.u'),
                 'http_status' => $httpStatus,
-                'headers' => $responseHeadersJson,
-                'body' => $responseBody,
+                'headers' => self::text($responseHeadersJson),
+                'body' => self::text($responseBody),
                 'id' => $this->normalizeId($deliveryId),
                 'worker_id' => $workerId,
             ],
@@ -281,7 +282,7 @@ final class OutboundDeliveryRepository implements OutboundDeliveryRepositoryInte
                 'retry_scheduled' => OutboundStatus::RetryScheduled->value,
                 'delivering' => OutboundStatus::Delivering->value,
                 'next_attempt_at' => $nextAttemptAt->format('Y-m-d H:i:s.u'),
-                'error' => $error,
+                'error' => self::text($error),
                 'id' => $this->normalizeId($deliveryId),
                 'worker_id' => $workerId,
             ],
@@ -311,13 +312,23 @@ final class OutboundDeliveryRepository implements OutboundDeliveryRepositoryInte
                 'failed' => OutboundStatus::Failed->value,
                 'delivering' => OutboundStatus::Delivering->value,
                 'http_status' => $httpStatus,
-                'body' => $responseBody,
-                'error' => $error,
+                'body' => self::text($responseBody),
+                'error' => self::text($error),
                 'id' => $this->normalizeId($deliveryId),
                 'worker_id' => $workerId,
             ],
         );
         return $result->rowCount > 0;
+    }
+
+    /**
+     * What the receiver or a driver said, as a text column takes it. Refused over one byte, the
+     * outcome went unrecorded, the worker stopped, and a delivery that had arrived was sent again
+     * when its lease ran out.
+     */
+    private static function text(?string $theirs): ?string
+    {
+        return $theirs === null ? null : Str::utf8($theirs);
     }
 
     /**
