@@ -590,4 +590,28 @@ SQL);
         self::assertSame($bursts, $this->rowCount(), 'one row per burst');
         self::assertSame($bursts, count($this->transport->sent), 'one transport send per burst');
     }
+
+    // ==================================================================
+    //  Scenario F — the receiver's answer
+    // ==================================================================
+
+    /** One byte that is not UTF-8 and the outcome was refused: sent again as soon as the lease ran out. */
+    #[Test]
+    public function a_delivery_is_sent_once_whatever_the_receiver_answers(): void
+    {
+        $this->registerEndpoint('stress-answer');
+        $this->transport->answer = "acc\xe8s";
+        $this->buildPublisher()->publish(new OutboundWebhookMessage(
+            endpointKey: 'stress-answer',
+            eventType: 'stress.event.v1',
+            payload: [],
+            idempotencyKey: 'answer',
+        ));
+
+        $first = $this->buildWorker()->processOne('worker-1');
+        $this->orm->getAdapter()->execute("UPDATE webhook_outbox SET lease_expires_at = '2020-01-01' WHERE lease_owner IS NOT NULL");
+        $second = $this->buildWorker()->processOne('worker-2');
+
+        self::assertSame(['delivered', true, 1], [$first->reason, $second->idleNoDeliveryDue, count($this->transport->sent)]);
+    }
 }

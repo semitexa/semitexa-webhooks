@@ -30,6 +30,9 @@ final class InMemoryWebhookTransport implements WebhookTransportInterface
     /** @var list<array{deliveryId: string, endpointKey: string, body: string, headers: list<string>}> */
     public array $sent = [];
 
+    /** What the receiver answers, with a 200. */
+    public string $answer = 'ok';
+
     public function __construct(
         private readonly InMemoryWebhookEndpointDefinitionRepository $endpointRepo,
         private readonly OutboundRequestSigner $signer,
@@ -77,6 +80,6 @@ final class InMemoryWebhookTransport implements WebhookTransportInterface
             'headers' => $headers,
         ];
 
-        return TransportResult::success(200, 'ok');
+        return TransportResult::success(200, $this->answer);
     }
 }
