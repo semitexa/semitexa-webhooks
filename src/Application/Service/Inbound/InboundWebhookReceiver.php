@@ -176,8 +176,8 @@ final class InboundWebhookReceiver
             headers: $envelope->headers,
             // A rejected request is anybody's: kept whole for the retention
             // window, unsigned bodies filled the inbox. Its hash and a head
-            // are enough to see what was tried.
-            rawBody: $verificationResult->verified ? $envelope->rawBody : mb_strcut($envelope->rawBody, 0, self::REJECTED_BODY_BYTES),
+            // are enough to see what was tried, and the head is only to be read.
+            rawBody: $verificationResult->verified ? $envelope->rawBody : Str::utf8(mb_strcut($envelope->rawBody, 0, self::REJECTED_BODY_BYTES)),
             rawBodySha256: $rawBodySha256,
             parsedEventType: self::clipped($this->extractEventType($envelope, $verificationResult->verified), 191),
             firstReceivedAt: $now,

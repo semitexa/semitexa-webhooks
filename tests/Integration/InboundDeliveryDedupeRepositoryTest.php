@@ -197,14 +197,16 @@ SQL);
         self::assertSame(InboundStatus::Processed, $this->repo->findByDedupeKey($received->getDedupeKey())?->getStatus());
     }
 
-    /** Unsigned it is anybody's, and refused as any forged one is: no 500 to fill the log with. */
+    /** Unsigned it is anybody's, and refused as any forged one is: no 500 to fill the log with. Its head is there to be read. */
     #[Test]
     public function an_unsigned_request_that_is_not_utf8_is_refused_like_any_other(): void
     {
-        $refused = $this->receiver()->receive($this->request("\xc7\xe0", self::OTHER_BYTES, signature: 'forged'));
+        foreach (["<a>\xc7\xe0</a>" => "<a>\u{FFFD}\u{FFFD}</a>", str_repeat('<a>', 2000) . "\xc7" => mb_strcut(str_repeat('<a>', 2000), 0, 4096)] as $body => $head) {
+            $refused = $this->receiver()->receive($this->request($body, self::OTHER_BYTES, signature: 'forged'));
 
-        $kept = $this->repo->findByDedupeKey($refused->getDedupeKey());
-        self::assertSame([InboundStatus::RejectedSignature, "\xc7\xe0"], [$kept?->getStatus(), $kept?->getRawBody()]);
+            $kept = $this->repo->findByDedupeKey($refused->getDedupeKey());
+            self::assertSame([InboundStatus::RejectedSignature, $head], [$kept?->getStatus(), $kept?->getRawBody()]);
+        }
     }
 
     /** What describes the request is cut to its columns, by characters, and says so of a letter nobody can read. */
