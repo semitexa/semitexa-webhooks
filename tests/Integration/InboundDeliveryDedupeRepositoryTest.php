@@ -8,11 +8,22 @@ use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Semitexa\Webhooks\Tests\Support\RequiresBackingServices;
 use Semitexa\Core\Container\ContainerFactory;
+use Semitexa\Orm\Application\Service\Uuid7;
 use Semitexa\Orm\OrmManager;
 use Semitexa\Webhooks\Application\Db\MySQL\Repository\InboundDeliveryRepository;
+use Semitexa\Webhooks\Application\Service\Inbound\HmacSha256SignatureVerifier;
+use Semitexa\Webhooks\Application\Service\Inbound\InboundDedupeKeyFactory;
+use Semitexa\Webhooks\Application\Service\Inbound\InboundWebhookReceiver;
+use Semitexa\Webhooks\Application\Service\Inbound\InboundWebhookService;
+use Semitexa\Webhooks\Domain\Contract\WebhookAttemptRepositoryInterface;
+use Semitexa\Webhooks\Domain\Contract\WebhookEndpointDefinitionRepositoryInterface;
+use Semitexa\Webhooks\Domain\Contract\WebhookInboundProcessorInterface;
 use Semitexa\Webhooks\Domain\Model\InboundDelivery;
+use Semitexa\Webhooks\Domain\Model\InboundWebhookEnvelope;
+use Semitexa\Webhooks\Domain\Model\WebhookEndpointDefinition;
 use Semitexa\Webhooks\Domain\Enum\InboundStatus;
 use Semitexa\Webhooks\Domain\Enum\SignatureStatus;
+use Semitexa\Webhooks\Domain\Enum\WebhookDirection;
 
 /**
  * Integration test for the inbound delivery dedupe atomic-claim contract.
@@ -149,6 +160,124 @@ SQL);
         $retry = $this->repo->insertOrMatchDedupe($this->makeDelivery('dedupe-test-reason'));
 
         self::assertSame([InboundStatus::Received, "acc\u{FFFD}s refus\u{FFFD}"], [$retry->getStatus(), $retry->getLastError()]);
+    }
+
+    // ------------------------------------------------------------------
+    //  What the columns would refuse: other bytes than text, and long texts
+    // ------------------------------------------------------------------
+
+    /**
+     * An XML in windows-1251, signed right, was answered 500 at every retry and never received. The
+     * processor gets the bytes that were signed, when they arrive and when the delivery is run again.
+     */
+    #[Test]
+    public function a_request_that_is_not_utf8_is_received_and_run_again_byte_for_byte(): void
+    {
+        $body = "<order><shop>\xc7\xe0\xec\xee\xe2</shop></order>\x00\xff";
+        $seen = new class implements WebhookInboundProcessorInterface {
+            /** @var list<string> */
+            public array $bodies = [];
+
+            public function process(InboundWebhookEnvelope $envelope): void
+            {
+                $this->bodies[] = $envelope->rawBody;
+                if (count($this->bodies) === 1) {
+                    throw new \RuntimeException('not yet');
+                }
+            }
+        };
+
+        $received = $this->receiver()->receive($this->request($body, self::OTHER_BYTES), $seen);
+        self::assertSame([InboundStatus::Failed, 'not yet'], [$received->getStatus(), $received->getLastError()]);
+        $kept = $this->repo->findByDedupeKey($received->getDedupeKey());
+        self::assertNotNull($kept);
+        $this->receiver()->replay($kept, $seen);
+
+        self::assertSame([$body, $body], $seen->bodies);
+        self::assertSame(InboundStatus::Processed, $this->repo->findByDedupeKey($received->getDedupeKey())?->getStatus());
+    }
+
+    /** Unsigned it is anybody's, and refused as any forged one is: no 500 to fill the log with. Its head is there to be read. */
+    #[Test]
+    public function an_unsigned_request_that_is_not_utf8_is_refused_like_any_other(): void
+    {
+        foreach (["<a>\xc7\xe0</a>" => "<a>\u{FFFD}\u{FFFD}</a>", str_repeat('<a>', 2000) . "\xc7" => mb_strcut(str_repeat('<a>', 2000), 0, 4096)] as $body => $head) {
+            $refused = $this->receiver()->receive($this->request($body, self::OTHER_BYTES, signature: 'forged'));
+
+            $kept = $this->repo->findByDedupeKey($refused->getDedupeKey());
+            self::assertSame([InboundStatus::RejectedSignature, $head], [$kept?->getStatus(), $kept?->getRawBody()]);
+        }
+    }
+
+    /** What describes the request is cut to its columns, by characters, and says so of a letter nobody can read. */
+    #[Test]
+    public function a_long_description_does_not_refuse_the_request(): void
+    {
+        $long = str_repeat('ї', 3000);
+        $received = $this->receiver()->receive(new InboundWebhookEnvelope(
+            endpointKey: 'partner', httpMethod: $long, requestUri: $long, contentType: $long,
+            headers: ['X-Webhook-Event-Id' => $long, 'X-Webhook-Event-Type' => $long] + $this->signed('{}'), rawBody: '{}',
+        ));
+
+        $kept = $this->repo->findByDedupeKey($received->getDedupeKey());
+        self::assertNotNull($kept);
+        self::assertSame(
+            [255, 191, 128, 16, 2048],
+            array_map(static fn (?string $text): int => mb_strlen((string) $text), [$kept->getProviderEventId(), $kept->getParsedEventType(), $kept->getContentType(), $kept->getHttpMethod(), $kept->getRequestUri()]),
+        );
+
+        $odd = $this->receiver()->receive($this->request('{"n":1}', self::OTHER_BYTES));
+        $kept = $this->repo->findByDedupeKey($odd->getDedupeKey());
+        self::assertSame(
+            ["evt \u{FFFD}", "type \u{FFFD}", "text/xml; charset=\u{FFFD}", '/webhooks/partner?q=' . "\u{FFFD}"],
+            [$kept?->getProviderEventId(), $kept?->getParsedEventType(), $kept?->getContentType(), $kept?->getRequestUri()],
+        );
+    }
+
+    private const array OTHER_BYTES = ['X-Webhook-Event-Id' => "evt \xe7", 'X-Webhook-Event-Type' => "type \xe7", 'X-Shop' => "\xc7\xe0"];
+
+    /** @param array<string, string> $headers */
+    private function request(string $body, array $headers, ?string $signature = null): InboundWebhookEnvelope
+    {
+        return new InboundWebhookEnvelope(
+            endpointKey: 'partner', httpMethod: 'POST', requestUri: "/webhooks/partner?q=\xe7", contentType: "text/xml; charset=\xe7",
+            headers: $headers + $this->signed($body, $signature), rawBody: $body,
+        );
+    }
+
+    /** @return array<string, string> */
+    private function signed(string $body, ?string $signature = null): array
+    {
+        $at = (string) time();
+
+        return ['X-Webhook-Timestamp' => $at, 'X-Webhook-Signature' => 'sha256=' . ($signature ?? hash_hmac('sha256', $at . '.' . $body, 'partner-secret'))];
+    }
+
+    private function receiver(): InboundWebhookReceiver
+    {
+        $endpoints = $this->createStub(WebhookEndpointDefinitionRepositoryInterface::class);
+        $endpoints->method('findByEndpointKey')->willReturn(new WebhookEndpointDefinition(
+            id: Uuid7::generate(), endpointKey: 'partner', direction: WebhookDirection::Inbound, providerKey: 'partner',
+            enabled: true, tenantId: null, verificationMode: 'hmac-sha256', signingMode: null, secretRef: 'partner-secret',
+            targetUrl: null, timeoutSeconds: 5, maxAttempts: 5, initialBackoffSeconds: 30, maxBackoffSeconds: 3600,
+            dedupeWindowSeconds: null, handlerClass: null, defaultHeaders: null, metadata: null,
+            createdAt: new \DateTimeImmutable(), updatedAt: new \DateTimeImmutable(),
+        ));
+        $service = new InboundWebhookService();
+        (new \ReflectionProperty($service, 'inboundRepo'))->setValue($service, $this->repo);
+        (new \ReflectionProperty($service, 'attemptRepo'))->setValue($service, $this->createStub(WebhookAttemptRepositoryInterface::class));
+        $receiver = new InboundWebhookReceiver();
+        foreach ([
+            'endpointRepo' => $endpoints,
+            'verifier' => new HmacSha256SignatureVerifier(),
+            'inboxRepo' => $this->repo,
+            'inboundService' => $service,
+            'dedupeKeyFactory' => new InboundDedupeKeyFactory(),
+        ] as $property => $value) {
+            (new \ReflectionProperty($receiver, $property))->setValue($receiver, $value);
+        }
+
+        return $receiver;
     }
 
     // ------------------------------------------------------------------

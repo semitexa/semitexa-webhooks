@@ -18,6 +18,8 @@ final class WebhookInboxMapper implements ResourceModelMapperInterface
     public function toDomain(object $resourceModel): object
     {
         $resourceModel instanceof WebhookInboxResourceModel || throw new \InvalidArgumentException('Unexpected resource model.');
+        /** @var array<string, mixed>|null $metadata */
+        $metadata = $resourceModel->metadataJson !== null ? json_decode($resourceModel->metadataJson, true, 512, JSON_THROW_ON_ERROR) : null;
 
         return new InboundDelivery(
             id: $resourceModel->id,
@@ -33,7 +35,7 @@ final class WebhookInboxMapper implements ResourceModelMapperInterface
             httpMethod: $resourceModel->httpMethod,
             requestUri: $resourceModel->requestUri,
             headers: $resourceModel->headersJson !== null ? json_decode($resourceModel->headersJson, true, 512, JSON_THROW_ON_ERROR) : null,
-            rawBody: $resourceModel->rawBody,
+            rawBody: self::asItCame($resourceModel->rawBody, $resourceModel->rawBodySha256),
             rawBodySha256: $resourceModel->rawBodySha256,
             parsedEventType: $resourceModel->parsedEventType,
             firstReceivedAt: $resourceModel->firstReceivedAt,
@@ -43,7 +45,7 @@ final class WebhookInboxMapper implements ResourceModelMapperInterface
             failedAt: $resourceModel->failedAt,
             duplicateCount: $resourceModel->duplicateCount,
             lastError: $resourceModel->lastError,
-            metadata: $resourceModel->metadataJson !== null ? json_decode($resourceModel->metadataJson, true, 512, JSON_THROW_ON_ERROR) : null,
+            metadata: $metadata,
             createdAt: $resourceModel->createdAt ?? new \DateTimeImmutable(),
         );
     }
@@ -65,8 +67,8 @@ final class WebhookInboxMapper implements ResourceModelMapperInterface
             contentType: $domainModel->getContentType(),
             httpMethod: $domainModel->getHttpMethod(),
             requestUri: $domainModel->getRequestUri(),
-            headersJson: $domainModel->getHeaders() !== null ? json_encode($domainModel->getHeaders(), JSON_THROW_ON_ERROR) : null,
-            rawBody: $domainModel->getRawBody(),
+            headersJson: $domainModel->getHeaders() !== null ? json_encode($domainModel->getHeaders(), JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE) : null,
+            rawBody: self::asText($domainModel->getRawBody(), $domainModel->getRawBodySha256()),
             rawBodySha256: $domainModel->getRawBodySha256(),
             parsedEventType: $domainModel->getParsedEventType(),
             firstReceivedAt: $domainModel->getFirstReceivedAt(),
@@ -82,5 +84,22 @@ final class WebhookInboxMapper implements ResourceModelMapperInterface
             createdAt: $domainModel->getCreatedAt(),
             updatedAt: new \DateTimeImmutable(),
         );
+    }
+
+    /**
+     * A sender's body is any bytes, and its column is text: MySQL refuses all of it over one byte that is no
+     * part of a character. Such a body is kept in base64, and not repaired, as what only describes the request
+     * is: a replay runs these bytes. The row's hash is of the bytes that came, so it says what the column holds.
+     */
+    private static function asText(?string $body, string $sha256): ?string
+    {
+        return $body !== null && preg_match('//u', $body) !== 1 && hash('sha256', $body) === $sha256 ? base64_encode($body) : $body;
+    }
+
+    private static function asItCame(?string $kept, string $sha256): ?string
+    {
+        $body = base64_decode($kept ?? '', true);
+
+        return $kept !== null && $body !== false && hash('sha256', $body) === $sha256 ? $body : $kept;
     }
 }

@@ -8,6 +8,7 @@ use Semitexa\Core\Attribute\AsService;
 use Semitexa\Core\Attribute\InjectAsReadonly;
 use Semitexa\Core\Discovery\BootDiagnostics;
 use Semitexa\Core\Environment;
+use Semitexa\Core\Support\Str;
 use Semitexa\Orm\Application\Service\Uuid7;
 use Semitexa\Webhooks\Domain\Contract\InboundDeliveryRepositoryInterface;
 use Semitexa\Webhooks\Domain\Contract\WebhookEndpointDefinitionRepositoryInterface;
@@ -136,10 +137,11 @@ final class InboundWebhookReceiver
         $verificationResult = $this->verifier->verify($verificationInput);
 
         // 3. Build dedupe key
-        // Header values, cut to their columns: under MySQL strict mode a long
-        // one failed the insert with a 500. The dedupe key hashes the full id.
+        // Anybody's text, made to fit its columns here and below: under MySQL
+        // strict mode a long one, or one that is not UTF-8, failed the insert
+        // with a 500 at every retry. The dedupe key hashes the full id.
         $providerEventIdFull = $this->extractProviderEventId($envelope);
-        $providerEventId = $providerEventIdFull === null ? null : mb_strcut($providerEventIdFull, 0, 255);
+        $providerEventId = self::clipped($providerEventIdFull, 255);
         $rawBodySha256 = hash('sha256', $envelope->rawBody);
         $dedupeKey = $this->dedupeKeyFactory->generate(
             $endpoint->getProviderKey(),
@@ -168,16 +170,16 @@ final class InboundWebhookReceiver
             dedupeKey: $dedupeKey,
             signatureStatus: $verificationResult->verified ? SignatureStatus::Verified : SignatureStatus::Rejected,
             status: InboundStatus::Received,
-            contentType: $envelope->contentType,
-            httpMethod: $envelope->httpMethod,
-            requestUri: $envelope->requestUri,
+            contentType: self::clipped($envelope->contentType, 128),
+            httpMethod: Str::clip($envelope->httpMethod, 16),
+            requestUri: Str::clip($envelope->requestUri, 2048),
             headers: $envelope->headers,
             // A rejected request is anybody's: kept whole for the retention
             // window, unsigned bodies filled the inbox. Its hash and a head
-            // are enough to see what was tried.
-            rawBody: $verificationResult->verified ? $envelope->rawBody : mb_strcut($envelope->rawBody, 0, self::REJECTED_BODY_BYTES),
+            // are enough to see what was tried, and the head is only to be read.
+            rawBody: $verificationResult->verified ? $envelope->rawBody : Str::utf8(mb_strcut($envelope->rawBody, 0, self::REJECTED_BODY_BYTES)),
             rawBodySha256: $rawBodySha256,
-            parsedEventType: ($type = $this->extractEventType($envelope, $verificationResult->verified)) === null ? null : mb_strcut($type, 0, 191),
+            parsedEventType: self::clipped($this->extractEventType($envelope, $verificationResult->verified), 191),
             firstReceivedAt: $now,
             lastReceivedAt: $now,
         );
@@ -290,6 +292,11 @@ final class InboundWebhookReceiver
         }
 
         return $delivery;
+    }
+
+    private static function clipped(?string $text, int $characters): ?string
+    {
+        return $text === null ? null : Str::clip($text, $characters);
     }
 
     private function extractProviderEventId(InboundWebhookEnvelope $envelope): ?string
