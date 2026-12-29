@@ -64,6 +64,18 @@ final class InboundReceiverRejectedBodyTest extends TestCase
         self::assertLessThan(8 * 1024 * 1024, $grew, sprintf('receiving a rejected %d-byte body took %d bytes', strlen($body), $grew));
     }
 
+    /** The head is cut by core's Str, which asks for no extension: tk-functions-no-polyfill-has. */
+    #[Test]
+    public function the_kept_head_of_a_rejected_body_ends_with_a_whole_letter(): void
+    {
+        $limit = (new \ReflectionClassConstant(InboundWebhookReceiver::class, 'REJECTED_BODY_BYTES'))->getValue();
+        self::assertIsInt($limit);
+        $kept = $this->receiver()->receive($this->envelope('a' . str_repeat('ї', $limit), signature: 'forged'))->getRawBody();
+
+        self::assertSame('a' . str_repeat('ї', intdiv($limit - 1, 2)), $kept);
+        self::assertLessThan($limit, \strlen($kept), 'one byte is left free: half a letter is not kept');
+    }
+
     private function envelope(string $body, ?string $signature = null, ?string $type = null): InboundWebhookEnvelope
     {
         $ts = (string) time();
