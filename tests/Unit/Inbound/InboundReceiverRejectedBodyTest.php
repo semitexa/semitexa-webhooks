@@ -76,6 +76,16 @@ final class InboundReceiverRejectedBodyTest extends TestCase
         self::assertLessThan($limit, \strlen($kept), 'one byte is left free: half a letter is not kept');
     }
 
+    #[Test]
+    public function the_kept_head_of_a_body_that_is_no_text_is_within_the_limit_too(): void
+    {
+        $limit = (new \ReflectionClassConstant(InboundWebhookReceiver::class, 'REJECTED_BODY_BYTES'))->getValue();
+        self::assertIsInt($limit);
+        $kept = $this->receiver()->receive($this->envelope(str_repeat("\x80", 2 * $limit), signature: 'forged'))->getRawBody();
+
+        self::assertSame(str_repeat("\u{FFFD}", intdiv($limit, 3)), $kept);
+    }
+
     private function envelope(string $body, ?string $signature = null, ?string $type = null): InboundWebhookEnvelope
     {
         $ts = (string) time();
