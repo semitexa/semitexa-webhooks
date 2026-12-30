@@ -7,6 +7,7 @@ namespace Semitexa\Webhooks\Tests\Integration;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Semitexa\Webhooks\Tests\Support\RequiresBackingServices;
+use Semitexa\Webhooks\Tests\Support\RollsBackAPooledTransaction;
 use Semitexa\Orm\OrmManager;
 use Semitexa\Webhooks\Auth\MySqlWebhookReplayStore;
 
@@ -26,6 +27,7 @@ use Semitexa\Webhooks\Auth\MySqlWebhookReplayStore;
 final class MySqlWebhookReplayStoreTest extends TestCase
 {
     use RequiresBackingServices;
+    use RollsBackAPooledTransaction;
 
     private OrmManager $orm;
     private MySqlWebhookReplayStore $store;
@@ -84,6 +86,74 @@ final class MySqlWebhookReplayStoreTest extends TestCase
 
         self::assertTrue($this->store->markIfFirstSeen('ownerless-key', 600));
         self::assertFalse($this->store->claimFor('ownerless-key', 'delivery-a', 600), 'a key claimed with no owner is nobody\'s');
+    }
+
+    /**
+     * tk-getadapter-writes-escape-transactions: a delivery received inside a transaction that rolled back left its key
+     * behind, and the sender's retry of the same bytes was ignored as a copy of a delivery that was not there.
+     */
+    #[Test]
+    public function a_claim_made_in_a_transaction_that_rolled_back_is_gone_with_it(): void
+    {
+        $answers = self::rolledBack(static function (OrmManager $orm): array {
+            $store = new MySqlWebhookReplayStore($orm);
+            $store->markSeen('marked-key');
+
+            return [$store->claimFor('claimed-key', 'delivery-a', 600), $store->markIfFirstSeen('first-key', 600), $store->seen('marked-key'), $store->claimFor('claimed-key', 'delivery-b', 600)];
+        });
+
+        self::assertSame([true, true, true, false], $answers, 'inside, the claims hold');
+        self::assertTrue($this->store->claimFor('claimed-key', 'delivery-b', 600), 'the retry is the first to claim it');
+        self::assertTrue($this->store->markIfFirstSeen('first-key', 600));
+        self::assertFalse($this->store->seen('marked-key'));
+    }
+
+    /** The transaction reads as of its beginning; the row that stops its insert may be younger. */
+    #[Test]
+    public function a_claim_that_another_worker_made_since_the_transaction_began_is_its_owners(): void
+    {
+        $answers = self::rolledBack(static function (OrmManager $orm): array {
+            $store = new MySqlWebhookReplayStore($orm);
+            $before = $store->seen('claimed-meanwhile');
+            $orm->getAdapter()->execute(
+                sprintf("INSERT INTO `%s` (replay_key, first_seen_at, owner) VALUES ('claimed-meanwhile', NOW(), 'delivery-a')", MySqlWebhookReplayStore::TABLE),
+            );
+
+            return [$before, $store->claimFor('claimed-meanwhile', 'delivery-a', 600), $store->claimFor('claimed-meanwhile', 'delivery-b', 600)];
+        });
+
+        self::assertSame([false, true, false], $answers);
+    }
+
+    /** A transaction that met the claim holds the row shared; whoever asks next is answered, not made to wait for its end. */
+    #[Test]
+    public function a_claim_met_in_an_open_transaction_is_answered_to_the_next_one_at_once(): void
+    {
+        $this->store->claimFor('claimed-before', 'delivery-a', 600);
+
+        $answers = self::rolledBack(static function (OrmManager $orm): array {
+            $met = (new MySqlWebhookReplayStore($orm))->claimFor('claimed-before', 'delivery-b', 600);
+            // In a coroutine of its own: a transaction begun in this one would join it.
+            $told = new \Swoole\Coroutine\Channel(1);
+            \Swoole\Coroutine::create(static function () use ($told): void {
+                $other = new OrmManager();
+                try {
+                    $told->push($other->getTransactionManager()->run(static function () use ($other): bool {
+                        $other->getQueryAdapter()->execute('SET SESSION innodb_lock_wait_timeout = 1');
+
+                        return (new MySqlWebhookReplayStore($other))->claimFor('claimed-before', 'delivery-a', 600);
+                    }));
+                } catch (\Throwable $e) {
+                    $told->push($e->getMessage());
+                } finally {
+                    $other->shutdown();
+                }
+            });
+
+            return [$met, $told->pop(10)];
+        });
+
+        self::assertSame([false, true], $answers);
     }
 
     #[Test]

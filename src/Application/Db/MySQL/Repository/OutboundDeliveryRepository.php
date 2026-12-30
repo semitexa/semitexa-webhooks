@@ -436,9 +436,10 @@ final class OutboundDeliveryRepository implements OutboundDeliveryRepositoryInte
         return $seconds === 0 ? 'NOW(6)' : sprintf('(NOW(6) + INTERVAL %d SECOND)', $seconds);
     }
 
+    /** The caller's transaction when there is one, as the repository's own reads and inserts: a reset on a connection of its own stayed when the caller rolled back. */
     private function adapter(): \Semitexa\Orm\Adapter\DatabaseAdapterInterface
     {
-        return $this->orm()->getAdapter();
+        return $this->orm()->getQueryAdapter();
     }
 
     /**

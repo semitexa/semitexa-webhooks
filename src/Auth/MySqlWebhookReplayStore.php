@@ -6,6 +6,7 @@ namespace Semitexa\Webhooks\Auth;
 
 use Semitexa\Orm\Adapter\DatabaseAdapterInterface;
 use Semitexa\Orm\Adapter\DialectResolver;
+use Semitexa\Orm\Adapter\ServerCapability;
 use Semitexa\Orm\Adapter\SqlIdentifier;
 use Semitexa\Orm\OrmManager;
 use Semitexa\Webhooks\Auth\Contract\ExpiringWebhookReplayStoreInterface;
@@ -61,9 +62,15 @@ use Semitexa\Webhooks\Auth\Contract\OwnedClaimUnavailableException;
  *   hand keeps `new MySqlWebhookReplayStore($orm)`.
  *
  * Connection management:
- *   Every statement goes through the ORM adapter's execute(), on the
- *   adapter's pooled connection. The claim's row count comes back through
- *   QueryResult::$rowCount (PDO's rowCount: 1 for inserted, 0 for skipped).
+ *   Every statement goes through the ORM adapter's execute(): on the
+ *   connection of the caller's transaction when there is one, on a pooled one
+ *   otherwise. A claim goes the way of the delivery it was made for: kept
+ *   after the caller's rollback, it named a delivery that was no longer there,
+ *   and the sender's retry of the same bytes was ignored as its copy. While
+ *   the transaction is open another claim of the key waits for it. In it seen()
+ *   answers as of the transaction's first read, a claim as of now. The claim's
+ *   row count comes back through QueryResult::$rowCount (PDO's rowCount: 1 for
+ *   inserted, 0 for skipped).
  */
 final class MySqlWebhookReplayStore implements ExpiringWebhookReplayStoreInterface, OwnedClaimStoreInterface
 {
@@ -71,10 +78,15 @@ final class MySqlWebhookReplayStore implements ExpiringWebhookReplayStoreInterfa
 
     public function __construct(private readonly OrmManager $orm) {}
 
+    private function adapter(): DatabaseAdapterInterface
+    {
+        return $this->orm->getQueryAdapter();
+    }
+
     public function seen(string $key): bool
     {
         $sql = sprintf('SELECT 1 FROM %s WHERE replay_key = :key LIMIT 1', SqlIdentifier::quote(self::TABLE));
-        $result = $this->orm->getAdapter()->execute($sql, ['key' => $key]);
+        $result = $this->adapter()->execute($sql, ['key' => $key]);
         return $result->fetchOne() !== null;
     }
 
@@ -83,7 +95,7 @@ final class MySqlWebhookReplayStore implements ExpiringWebhookReplayStoreInterfa
         // Idempotent: if the row exists already, we leave it alone (including
         // its existing expires_at). The same skip-a-duplicate insert as
         // markIfFirstSeen, discarding the result.
-        $adapter = $this->orm->getAdapter();
+        $adapter = $this->adapter();
         $adapter->execute(self::insertIfAbsent($adapter), [
             'key'            => $key,
             'first_seen_at'  => (new \DateTimeImmutable())->format('Y-m-d H:i:s'),
@@ -96,7 +108,7 @@ final class MySqlWebhookReplayStore implements ExpiringWebhookReplayStoreInterfa
         $now = new \DateTimeImmutable();
         $expiresAt = $ttlSeconds !== null ? $now->modify('+' . max(0, $ttlSeconds) . ' seconds') : null;
 
-        $adapter = $this->orm->getAdapter();
+        $adapter = $this->adapter();
         $result = $adapter->execute(self::insertIfAbsent($adapter), [
             'key'            => $key,
             'first_seen_at'  => $now->format('Y-m-d H:i:s'),
@@ -122,7 +134,7 @@ final class MySqlWebhookReplayStore implements ExpiringWebhookReplayStoreInterfa
     {
         $now = new \DateTimeImmutable();
         $expiresAt = $ttlSeconds !== null ? $now->modify('+' . max(0, $ttlSeconds) . ' seconds') : null;
-        $adapter = $this->orm->getAdapter();
+        $adapter = $this->adapter();
 
         try {
             $inserted = $adapter->execute(self::insertIfAbsent($adapter, withOwner: true), [
@@ -145,8 +157,13 @@ final class MySqlWebhookReplayStore implements ExpiringWebhookReplayStoreInterfa
             return true;
         }
 
+        // Locked, so read as it is now: in the caller's transaction a plain read is of the moment that one began,
+        // and the row that has just stopped the insert may be younger. The lock is the shared one the skipped insert
+        // has already taken: asking for more, two transactions stopped by one row wait for each other.
+        // LOCK IN SHARE MODE, not FOR SHARE: MySQL 8 takes both, MariaDB only this.
+        $lock = $adapter->supports(ServerCapability::LockingReads) ? ' LOCK IN SHARE MODE' : '';
         $row = $adapter->execute(
-            sprintf('SELECT owner FROM %s WHERE replay_key = :key LIMIT 1', SqlIdentifier::quote(self::TABLE)),
+            sprintf('SELECT owner FROM %s WHERE replay_key = :key LIMIT 1%s', SqlIdentifier::quote(self::TABLE), $lock),
             ['key' => $key],
         )->fetchOne();
 
@@ -169,7 +186,7 @@ final class MySqlWebhookReplayStore implements ExpiringWebhookReplayStoreInterfa
      */
     public function clear(): void
     {
-        $this->orm->getAdapter()->execute(sprintf('DELETE FROM %s', SqlIdentifier::quote(self::TABLE)));
+        $this->adapter()->execute(sprintf('DELETE FROM %s', SqlIdentifier::quote(self::TABLE)));
     }
 
     public function isShared(): bool
@@ -220,7 +237,7 @@ final class MySqlWebhookReplayStore implements ExpiringWebhookReplayStoreInterfa
         $sql = $limit !== null && $limit > 0
             ? sprintf('DELETE FROM %1$s WHERE replay_key IN (SELECT replay_key FROM (SELECT replay_key FROM %1$s WHERE %2$s LIMIT %3$d) AS expired)', $table, $where, $limit)
             : sprintf('DELETE FROM %s WHERE %s', $table, $where);
-        $result = $this->orm->getAdapter()->execute($sql, $params);
+        $result = $this->adapter()->execute($sql, $params);
         return $result->rowCount;
     }
 
@@ -241,7 +258,7 @@ final class MySqlWebhookReplayStore implements ExpiringWebhookReplayStoreInterfa
             $sql .= " AND replay_key LIKE :tenant_prefix ESCAPE '!'";
             $params['tenant_prefix'] = self::likeEscape(self::tenantKeyPrefix($tenantId)) . '%';
         }
-        $row = $this->orm->getAdapter()->execute($sql, $params)->fetchOne();
+        $row = $this->adapter()->execute($sql, $params)->fetchOne();
         return (int) ($row['c'] ?? 0);
     }
 
