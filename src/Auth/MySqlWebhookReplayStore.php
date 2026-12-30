@@ -67,7 +67,8 @@ use Semitexa\Webhooks\Auth\Contract\OwnedClaimUnavailableException;
  *   otherwise. A claim goes the way of the delivery it was made for: kept
  *   after the caller's rollback, it named a delivery that was no longer there,
  *   and the sender's retry of the same bytes was ignored as its copy. While
- *   the transaction is open another claim of the key waits for it. The claim's
+ *   the transaction is open another claim of the key waits for it. In it seen()
+ *   answers as of the transaction's first read, a claim as of now. The claim's
  *   row count comes back through QueryResult::$rowCount (PDO's rowCount: 1 for
  *   inserted, 0 for skipped).
  */
@@ -157,8 +158,10 @@ final class MySqlWebhookReplayStore implements ExpiringWebhookReplayStoreInterfa
         }
 
         // Locked, so read as it is now: in the caller's transaction a plain read is of the moment that one began,
-        // and the row that has just stopped the insert may be younger.
-        $lock = $adapter->supports(ServerCapability::LockingReads) ? ' FOR UPDATE' : '';
+        // and the row that has just stopped the insert may be younger. The lock is the shared one the skipped insert
+        // has already taken: asking for more, two transactions stopped by one row wait for each other.
+        // LOCK IN SHARE MODE, not FOR SHARE: MySQL 8 takes both, MariaDB only this.
+        $lock = $adapter->supports(ServerCapability::LockingReads) ? ' LOCK IN SHARE MODE' : '';
         $row = $adapter->execute(
             sprintf('SELECT owner FROM %s WHERE replay_key = :key LIMIT 1%s', SqlIdentifier::quote(self::TABLE), $lock),
             ['key' => $key],

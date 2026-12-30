@@ -125,6 +125,37 @@ final class MySqlWebhookReplayStoreTest extends TestCase
         self::assertSame([false, true, false], $answers);
     }
 
+    /** A transaction that met the claim holds the row shared; whoever asks next is answered, not made to wait for its end. */
+    #[Test]
+    public function a_claim_met_in_an_open_transaction_is_answered_to_the_next_one_at_once(): void
+    {
+        $this->store->claimFor('claimed-before', 'delivery-a', 600);
+
+        $answers = self::rolledBack(static function (OrmManager $orm): array {
+            $met = (new MySqlWebhookReplayStore($orm))->claimFor('claimed-before', 'delivery-b', 600);
+            // In a coroutine of its own: a transaction begun in this one would join it.
+            $told = new \Swoole\Coroutine\Channel(1);
+            \Swoole\Coroutine::create(static function () use ($told): void {
+                $other = new OrmManager();
+                try {
+                    $told->push($other->getTransactionManager()->run(static function () use ($other): bool {
+                        $other->getQueryAdapter()->execute('SET SESSION innodb_lock_wait_timeout = 1');
+
+                        return (new MySqlWebhookReplayStore($other))->claimFor('claimed-before', 'delivery-a', 600);
+                    }));
+                } catch (\Throwable $e) {
+                    $told->push($e->getMessage());
+                } finally {
+                    $other->shutdown();
+                }
+            });
+
+            return [$met, $told->pop(10)];
+        });
+
+        self::assertSame([false, true], $answers);
+    }
+
     #[Test]
     public function claimFor_on_a_table_with_no_owner_column_is_unavailable_not_broken(): void
     {
