@@ -16,6 +16,7 @@ use Semitexa\Orm\Query\Operator;
 use Semitexa\Orm\Application\Service\Uuid7;
 use Semitexa\Orm\Repository\DomainRepository;
 use Semitexa\Webhooks\Application\Db\MySQL\Model\WebhookOutboxResourceModel;
+use Semitexa\Webhooks\Application\Service\BatchedDelete;
 use Semitexa\Webhooks\Domain\Contract\OutboundDeliveryRepositoryInterface;
 use Semitexa\Webhooks\Domain\Model\OutboundDelivery;
 use Semitexa\Webhooks\Domain\Enum\OutboundStatus;
@@ -206,20 +207,21 @@ final class OutboundDeliveryRepository implements OutboundDeliveryRepositoryInte
 
         // One statement: checked first and saved after, the reset could land
         // on a row a worker had just claimed, strip its lease, and the next
-        // worker sent it a second time.
+        // worker sent it a second time. What a forced replay leaves out is
+        // decided here, not by `:force = 1`: SQLite is given a value as text,
+        // which is no number to it, and a delivered row was never sent again.
         return $this->adapter()->execute(
             "UPDATE webhook_outbox
              SET status = :pending, next_attempt_at = {$now}, attempt_count = 0,
                  lease_owner = NULL, lease_expires_at = NULL, last_error = NULL
              WHERE id = :id
                AND NOT (status = :delivering AND lease_expires_at IS NOT NULL AND lease_expires_at > {$now})
-               AND (status <> :delivered OR :allow_delivered = 1)",
+               " . ($allowDelivered ? '' : 'AND status <> :delivered'),
             [
                 'pending' => OutboundStatus::Pending->value,
                 'delivering' => OutboundStatus::Delivering->value,
-                'delivered' => OutboundStatus::Delivered->value,
-                'allow_delivered' => $allowDelivered ? 1 : 0,
                 'id' => $this->normalizeId($deliveryId),
+                ...($allowDelivered ? [] : ['delivered' => OutboundStatus::Delivered->value]),
             ],
         )->rowCount > 0
             // MySQL counts changed rows: a row already pending, due and with
@@ -357,8 +359,7 @@ final class OutboundDeliveryRepository implements OutboundDeliveryRepositoryInte
 
     public function deleteTerminalOlderThan(\DateTimeImmutable $cutoff, ?int $limit = null, ?string $tenantId = null): int
     {
-        $sql = 'DELETE FROM webhook_outbox
-                WHERE created_at < :cutoff
+        $where = 'created_at < :cutoff
                   AND status IN (:delivered, :failed, :cancelled)
                   AND (lease_expires_at IS NULL OR lease_expires_at <= ' . $this->sqlNow() . ')';
         $params = [
@@ -369,15 +370,12 @@ final class OutboundDeliveryRepository implements OutboundDeliveryRepositoryInte
         ];
 
         if ($tenantId !== null) {
-            $sql .= ' AND tenant_id = :tenant_id';
+            $where .= ' AND tenant_id = :tenant_id';
             $params['tenant_id'] = $tenantId;
         }
+        $adapter = $this->adapter();
 
-        if ($limit !== null && $limit > 0) {
-            $sql .= ' LIMIT ' . $limit;
-        }
-
-        return $this->adapter()->execute($sql, $params)->rowCount;
+        return $adapter->execute(BatchedDelete::sql($adapter, 'webhook_outbox', $where, $limit), $params)->rowCount;
     }
 
     public function countTerminalOlderThan(\DateTimeImmutable $cutoff, ?string $tenantId = null): int

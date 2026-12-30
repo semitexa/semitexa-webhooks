@@ -11,6 +11,7 @@ use Semitexa\Orm\Query\Direction;
 use Semitexa\Orm\Query\Operator;
 use Semitexa\Orm\Repository\DomainRepository;
 use Semitexa\Webhooks\Application\Db\MySQL\Model\WebhookAttemptResourceModel;
+use Semitexa\Webhooks\Application\Service\BatchedDelete;
 use Semitexa\Webhooks\Domain\Contract\WebhookAttemptRepositoryInterface;
 use Semitexa\Webhooks\Domain\Model\WebhookAttempt;
 
@@ -53,13 +54,10 @@ final class WebhookAttemptRepository implements WebhookAttemptRepositoryInterfac
 
     public function deleteOlderThan(\DateTimeImmutable $cutoff, ?int $limit = null): int
     {
-        $sql = 'DELETE FROM webhook_attempts WHERE created_at < :cutoff';
-        if ($limit !== null && $limit > 0) {
-            $sql .= ' LIMIT ' . $limit;
-        }
+        $adapter = $this->adapter();
 
-        return $this->adapter()->execute(
-            $sql,
+        return $adapter->execute(
+            BatchedDelete::sql($adapter, 'webhook_attempts', 'created_at < :cutoff', $limit),
             ['cutoff' => $cutoff->format('Y-m-d H:i:s.u')],
         )->rowCount;
     }

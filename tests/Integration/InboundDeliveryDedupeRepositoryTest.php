@@ -398,6 +398,20 @@ SQL);
         self::assertFalse($this->repo->claimForReplay($row->getId(), true), 'processing since a moment ago, not stuck');
     }
 
+    #[Test]
+    public function force_takes_a_row_whose_worker_died_and_none_whose_signature_was_refused(): void
+    {
+        $row = $this->repo->insertOrMatchDedupe($this->makeDelivery('dedupe-test-stuck'));
+        $set = fn (string $signature, string $status): mixed => $this->orm->getAdapter()->execute("UPDATE webhook_inbox SET signature_status = '{$signature}', status = '{$status}', processing_started_at = '2001-01-01 00:00:00' WHERE dedupe_key = 'dedupe-test-stuck'");
+
+        $set('verified', 'processing');
+        self::assertFalse($this->repo->claimForReplay($row->getId(), false));
+        self::assertTrue($this->repo->claimForReplay($row->getId(), true));
+
+        $set('rejected', 'processed');
+        self::assertFalse($this->repo->claimForReplay($row->getId(), true), 'force is no signature');
+    }
+
     /** A replay taking a row a provider retry was moving on ran the processor twice. */
     #[Test]
     public function a_replay_takes_a_waiting_row_only_once_it_has_been_still(): void

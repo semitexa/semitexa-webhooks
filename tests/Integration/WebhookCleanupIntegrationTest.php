@@ -441,6 +441,25 @@ SQL);
     }
 
     #[Test]
+    public function a_batch_of_the_inbox_and_of_the_attempts_leaves_the_rest_for_the_next_run(): void
+    {
+        $old = new \DateTimeImmutable('-30 days');
+        for ($i = 0; $i < 3; $i++) {
+            $this->insertInbox('batch-in-a-' . $i, InboundStatus::Processed, $old, tenantId: 'tenant-a');
+            $this->insertAttempt('batch-att-' . $i, $old);
+        }
+        $this->insertInbox('batch-in-b', InboundStatus::Processed, $old, tenantId: 'tenant-b');
+
+        $ofOneTenant = $this->retention->purge(batchSize: 2, dryRun: false, retentionDaysOverride: null, tenantId: 'tenant-a');
+        self::assertSame([2, 2], [$ofOneTenant['inbox'], $this->inboxTotal()]);
+        self::assertSame(1, $this->inboxCountWhereDedupe('batch-in-b'), 'another tenant is not in the batch');
+
+        $ofAll = $this->retention->purge(batchSize: 2, dryRun: false);
+        self::assertSame([2, 2], [$ofAll['inbox'], $ofAll['attempts']]);
+        self::assertSame([0, 1], [$this->inboxTotal(), $this->attemptCount()]);
+    }
+
+    #[Test]
     public function batch_size_zero_means_unbounded(): void
     {
         $old = new \DateTimeImmutable('-30 days');

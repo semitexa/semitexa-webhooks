@@ -11,6 +11,7 @@ use Semitexa\Orm\Query\Direction;
 use Semitexa\Orm\Query\Operator;
 use Semitexa\Orm\Repository\DomainRepository;
 use Semitexa\Webhooks\Application\Db\MySQL\Model\WebhookInboxResourceModel;
+use Semitexa\Webhooks\Application\Service\BatchedDelete;
 use Semitexa\Webhooks\Domain\Contract\InboundDeliveryRepositoryInterface;
 use Semitexa\Webhooks\Domain\Enum\InboundStatus;
 use Semitexa\Webhooks\Domain\Model\InboundDelivery;
@@ -191,8 +192,7 @@ final class InboundDeliveryRepository implements InboundDeliveryRepositoryInterf
 
     public function deleteTerminalOlderThan(\DateTimeImmutable $cutoff, ?int $limit = null, ?string $tenantId = null): int
     {
-        $sql = 'DELETE FROM webhook_inbox
-                WHERE created_at < :cutoff
+        $where = 'created_at < :cutoff
                   AND status IN (:processed, :failed, :rejected_signature, :duplicate_ignored)';
         $params = [
             'cutoff'             => $cutoff->format('Y-m-d H:i:s.u'),
@@ -203,15 +203,12 @@ final class InboundDeliveryRepository implements InboundDeliveryRepositoryInterf
         ];
 
         if ($tenantId !== null) {
-            $sql .= ' AND tenant_id = :tenant_id';
+            $where .= ' AND tenant_id = :tenant_id';
             $params['tenant_id'] = $tenantId;
         }
+        $adapter = $this->adapter();
 
-        if ($limit !== null && $limit > 0) {
-            $sql .= ' LIMIT ' . $limit;
-        }
-
-        return $this->adapter()->execute($sql, $params)->rowCount;
+        return $adapter->execute(BatchedDelete::sql($adapter, 'webhook_inbox', $where, $limit), $params)->rowCount;
     }
 
     public function countTerminalOlderThan(\DateTimeImmutable $cutoff, ?string $tenantId = null): int
@@ -282,23 +279,29 @@ final class InboundDeliveryRepository implements InboundDeliveryRepositoryInterf
         // processing_started_at restarts with the claim: a processed row kept
         // the one of its first run, so a second forced replay read the row it
         // had just lost as stuck and ran the processor again.
+        // Written only with force, not asked of the database as `:force = 1`:
+        // SQLite is given a value as text, which is no number to it, and a
+        // forced replay did nothing there.
+        $now = (new \DateTimeImmutable('now', new \DateTimeZone('UTC')))->format('Y-m-d H:i:s');
+        $withForce = $allowProcessed
+            ? "OR status = 'processed'
+                 OR (status = 'processing' AND COALESCE(processing_started_at, updated_at, first_received_at) < :stale_processing)"
+            : '';
+
         return $this->adapter()->execute(
             "UPDATE webhook_inbox SET status = 'processing', updated_at = :now, processing_started_at = :now_started
              WHERE id = :id AND signature_status = 'verified'
                AND (
                     status = 'failed'
-                 OR (status = 'processed' AND :allow_processed = 1)
                  OR (status IN ('received', 'verified') AND COALESCE(updated_at, first_received_at) < :stale_waiting)
-                 OR (status = 'processing' AND :allow_stuck = 1 AND COALESCE(processing_started_at, updated_at, first_received_at) < :stale_processing)
+                 {$withForce}
                )",
             [
                 'id' => $this->replayId($id),
-                'allow_processed' => $allowProcessed ? 1 : 0,
-                'allow_stuck' => $allowProcessed ? 1 : 0,
                 'stale_waiting' => $stale,
-                'stale_processing' => $stale,
-                'now' => (new \DateTimeImmutable('now', new \DateTimeZone('UTC')))->format('Y-m-d H:i:s'),
-                'now_started' => (new \DateTimeImmutable('now', new \DateTimeZone('UTC')))->format('Y-m-d H:i:s'),
+                'now' => $now,
+                'now_started' => $now,
+                ...($allowProcessed ? ['stale_processing' => $stale] : []),
             ],
         )->rowCount === 1;
     }
