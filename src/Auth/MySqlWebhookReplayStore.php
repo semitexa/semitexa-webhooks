@@ -6,6 +6,7 @@ namespace Semitexa\Webhooks\Auth;
 
 use Semitexa\Orm\Adapter\DatabaseAdapterInterface;
 use Semitexa\Orm\Adapter\DialectResolver;
+use Semitexa\Orm\Adapter\ServerCapability;
 use Semitexa\Orm\Adapter\SqlIdentifier;
 use Semitexa\Orm\OrmManager;
 use Semitexa\Webhooks\Auth\Contract\ExpiringWebhookReplayStoreInterface;
@@ -155,8 +156,11 @@ final class MySqlWebhookReplayStore implements ExpiringWebhookReplayStoreInterfa
             return true;
         }
 
+        // Locked, so read as it is now: in the caller's transaction a plain read is of the moment that one began,
+        // and the row that has just stopped the insert may be younger.
+        $lock = $adapter->supports(ServerCapability::LockingReads) ? ' FOR UPDATE' : '';
         $row = $adapter->execute(
-            sprintf('SELECT owner FROM %s WHERE replay_key = :key LIMIT 1', SqlIdentifier::quote(self::TABLE)),
+            sprintf('SELECT owner FROM %s WHERE replay_key = :key LIMIT 1%s', SqlIdentifier::quote(self::TABLE), $lock),
             ['key' => $key],
         )->fetchOne();
 

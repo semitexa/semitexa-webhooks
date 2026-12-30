@@ -108,6 +108,23 @@ final class MySqlWebhookReplayStoreTest extends TestCase
         self::assertFalse($this->store->seen('marked-key'));
     }
 
+    /** The transaction reads as of its beginning; the row that stops its insert may be younger. */
+    #[Test]
+    public function a_claim_that_another_worker_made_since_the_transaction_began_is_its_owners(): void
+    {
+        $answers = self::rolledBack(static function (OrmManager $orm): array {
+            $store = new MySqlWebhookReplayStore($orm);
+            $before = $store->seen('claimed-meanwhile');
+            $orm->getAdapter()->execute(
+                sprintf("INSERT INTO `%s` (replay_key, first_seen_at, owner) VALUES ('claimed-meanwhile', NOW(), 'delivery-a')", MySqlWebhookReplayStore::TABLE),
+            );
+
+            return [$before, $store->claimFor('claimed-meanwhile', 'delivery-a', 600), $store->claimFor('claimed-meanwhile', 'delivery-b', 600)];
+        });
+
+        self::assertSame([false, true, false], $answers);
+    }
+
     #[Test]
     public function claimFor_on_a_table_with_no_owner_column_is_unavailable_not_broken(): void
     {
