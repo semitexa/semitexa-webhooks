@@ -7,6 +7,7 @@ namespace Semitexa\Webhooks\Tests\Integration;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Semitexa\Webhooks\Tests\Support\RequiresBackingServices;
+use Semitexa\Webhooks\Tests\Support\RollsBackAPooledTransaction;
 use Semitexa\Orm\OrmManager;
 use Semitexa\Webhooks\Auth\MySqlWebhookReplayStore;
 
@@ -26,6 +27,7 @@ use Semitexa\Webhooks\Auth\MySqlWebhookReplayStore;
 final class MySqlWebhookReplayStoreTest extends TestCase
 {
     use RequiresBackingServices;
+    use RollsBackAPooledTransaction;
 
     private OrmManager $orm;
     private MySqlWebhookReplayStore $store;
@@ -84,6 +86,26 @@ final class MySqlWebhookReplayStoreTest extends TestCase
 
         self::assertTrue($this->store->markIfFirstSeen('ownerless-key', 600));
         self::assertFalse($this->store->claimFor('ownerless-key', 'delivery-a', 600), 'a key claimed with no owner is nobody\'s');
+    }
+
+    /**
+     * tk-getadapter-writes-escape-transactions: a delivery received inside a transaction that rolled back left its key
+     * behind, and the sender's retry of the same bytes was ignored as a copy of a delivery that was not there.
+     */
+    #[Test]
+    public function a_claim_made_in_a_transaction_that_rolled_back_is_gone_with_it(): void
+    {
+        $answers = self::rolledBack(static function (OrmManager $orm): array {
+            $store = new MySqlWebhookReplayStore($orm);
+            $store->markSeen('marked-key');
+
+            return [$store->claimFor('claimed-key', 'delivery-a', 600), $store->markIfFirstSeen('first-key', 600), $store->seen('marked-key'), $store->claimFor('claimed-key', 'delivery-b', 600)];
+        });
+
+        self::assertSame([true, true, true, false], $answers, 'inside, the claims hold');
+        self::assertTrue($this->store->claimFor('claimed-key', 'delivery-b', 600), 'the retry is the first to claim it');
+        self::assertTrue($this->store->markIfFirstSeen('first-key', 600));
+        self::assertFalse($this->store->seen('marked-key'));
     }
 
     #[Test]

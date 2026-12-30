@@ -7,6 +7,7 @@ namespace Semitexa\Webhooks\Tests\Integration;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Semitexa\Webhooks\Tests\Support\RequiresBackingServices;
+use Semitexa\Webhooks\Tests\Support\RollsBackAPooledTransaction;
 use Semitexa\Core\Container\ContainerFactory;
 use Semitexa\Orm\OrmManager;
 use Semitexa\Webhooks\Application\Db\MySQL\Repository\OutboundDeliveryRepository;
@@ -32,6 +33,7 @@ use Semitexa\Webhooks\Domain\Model\OutboundDelivery;
 final class OutboundDeliveryRepositoryRaceTest extends TestCase
 {
     use RequiresBackingServices;
+    use RollsBackAPooledTransaction;
 
     private OrmManager $orm;
     private OutboundDeliveryRepository $repo;
@@ -306,6 +308,23 @@ SQL);
         $due = $this->orm->getAdapter()->execute("SELECT id FROM webhook_outbox WHERE idempotency_key = 'idem-due'")->fetchColumn();
 
         self::assertSame([(string) $due], $candidates);
+    }
+
+    /** tk-getadapter-writes-escape-transactions: reset on a connection of its own, the delivery went out again though the caller rolled back. */
+    #[Test]
+    public function what_a_transaction_did_to_a_delivery_rolls_back_with_it(): void
+    {
+        $failed = $this->makeDelivery('idem-rolled-back', OutboundStatus::Failed);
+
+        $reset = self::rolledBack(static function (OrmManager $orm) use ($failed): bool {
+            $repo = new OutboundDeliveryRepository();
+            (new \ReflectionProperty($repo, 'orm'))->setValue($repo, $orm);
+
+            return $repo->resetToPendingUnlessLeased($failed->getId(), false);
+        });
+
+        self::assertTrue($reset);
+        self::assertSame('failed', $this->dbRow('idem-rolled-back')['status']);
     }
 
     /** Checked, then saved, the reset could land on a row a worker had just claimed. */
