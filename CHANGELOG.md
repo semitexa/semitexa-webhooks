@@ -7,7 +7,7 @@ next release tag. This file is machine-read by `update:changelog` and the OS
 
 It begins after 2026.12.30.0435; what earlier releases changed is in their tags and pull requests.
 
-## Unreleased
+## 2026.12.31.0130 — 2026-12-31
 
 ### Fixed
 - On SQLite `webhook:cleanup` stopped with a syntax error unless it ran with `--batch-size=0` or `--dry-run`, so old webhooks were never removed. It takes its batches there as on MySQL now. **Check** a site on SQLite that has had webhooks for long: the first run removes at most 1,000 rows of each table, and the next ones the rest.
